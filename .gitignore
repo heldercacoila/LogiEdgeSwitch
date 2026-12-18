@@ -1,0 +1,8 @@
+# Machine-specific config overrides in repository root (keep config.json and configs/*.json)
+/config.*.json
+
+# Runtime logs and temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

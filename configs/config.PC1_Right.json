@@ -1,0 +1,22 @@
+{
+  "machineRole": "PC1_Right",
+  "localChannel": 1,
+  "transport": "auto",
+  "productIds": [],
+  "edgeTolerancePx": 2,
+  "alignTolerancePx": 50,
+  "dwellMs": 150,
+  "cooldownMs": 1500,
+  "nudgePx": 50,
+  "pollIntervalMs": 25,
+  "monitorRefreshMs": 2000,
+  "postSwitchCtrlReleaseDelayMs": 250,
+  "edges": {
+    "left": 2
+  },
+  "channels": {
+    "1": "PC 1 (Right)",
+    "2": "PC 2 (Center)",
+    "3": "PC 3 (Left)"
+  }
+}
