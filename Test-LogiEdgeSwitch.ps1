@@ -253,6 +253,68 @@ Invoke-TestCase "HID++ 2.0 packet builders produce valid 20-byte BLE and Receive
     Assert-Equal 0x01 $setHost[4] "0-based host 1 (PC 2)"
 }
 
+Invoke-TestCase "ExecuteVerifiedSwitch succeeds on attempt 1 when all devices disconnect immediately" {
+    $devs = [LogiDeviceInfo[]]@(
+        (New-Object LogiDeviceInfo -Property @{ DevicePath = "mouse"; ProductId = 0xB020; Transport = "BLE"; DeviceIndex = 0xFF; ChangeHostFeatureIndex = 0x0C; ReportLength = 20 }),
+        (New-Object LogiDeviceInfo -Property @{ DevicePath = "kbd";   ProductId = 0xB378; Transport = "BLE"; DeviceIndex = 0xFF; ChangeHostFeatureIndex = 0x0A; ReportLength = 20 })
+    )
+    $sendLog = New-Object 'System.Collections.Generic.List[string]'
+    $sendFn = [System.Func[LogiDeviceInfo, byte, string]]{ param($d, $t) $sendLog.Add($d.DevicePath); return "" }
+    $stillFn = [System.Func[LogiDeviceInfo, byte, bool]]{ param($d, $t) return $false }
+    $sleepFn = [System.Action[int]]{ param($ms) }
+
+    $res = [LogiHidNative]::ExecuteVerifiedSwitch($devs, 3, 3, 300, $sendFn, $stillFn, $sleepFn)
+    Assert-Equal 2 $res.Length "Two results"
+    Assert-Equal 2 $sendLog.Count "Each device sent once"
+    Assert-Equal 1 $res[0].Attempts "Mouse attempt count"
+    Assert-Equal 1 $res[1].Attempts "Keyboard attempt count"
+    Assert-True ($res[0].VerifiedDisconnected -and $res[1].VerifiedDisconnected) "Both verified disconnected"
+    Assert-True ($res[0].Success -and $res[1].Success) "Both succeeded"
+}
+
+Invoke-TestCase "ExecuteVerifiedSwitch selectively retries only keyboard when mouse switches on attempt 1 and keyboard stays behind" {
+    $devs = [LogiDeviceInfo[]]@(
+        (New-Object LogiDeviceInfo -Property @{ DevicePath = "mouse"; ProductId = 0xB020; Transport = "BLE"; DeviceIndex = 0xFF; ChangeHostFeatureIndex = 0x0C; ReportLength = 20 }),
+        (New-Object LogiDeviceInfo -Property @{ DevicePath = "kbd";   ProductId = 0xB378; Transport = "BLE"; DeviceIndex = 0xFF; ChangeHostFeatureIndex = 0x0A; ReportLength = 20 })
+    )
+    $counts = @{ mouse = 0; kbd = 0 }
+    $sendFn = [System.Func[LogiDeviceInfo, byte, string]]{
+        param($d, $t)
+        $counts[$d.DevicePath] = $counts[$d.DevicePath] + 1
+        return ""
+    }
+    $stillFn = [System.Func[LogiDeviceInfo, byte, bool]]{
+        param($d, $t)
+        if ($d.DevicePath -eq "mouse") { return $false }
+        # Keyboard remains connected until after attempt 2
+        return ($counts["kbd"] -lt 2)
+    }
+    $sleepFn = [System.Action[int]]{ param($ms) }
+
+    $res = [LogiHidNative]::ExecuteVerifiedSwitch($devs, 1, 3, 300, $sendFn, $stillFn, $sleepFn)
+    Assert-Equal 1 $counts["mouse"] "Mouse must not be retried once verified disconnected"
+    Assert-Equal 2 $counts["kbd"] "Keyboard must be selectively retried on round 2"
+    Assert-Equal 1 $res[0].Attempts "Mouse attempts"
+    Assert-Equal 2 $res[1].Attempts "Keyboard attempts"
+    Assert-True ($res[0].VerifiedDisconnected -and $res[1].VerifiedDisconnected) "Both verified disconnected after selective retry"
+    Assert-True ($res[0].Success -and $res[1].Success) "Both succeeded"
+}
+
+Invoke-TestCase "ExecuteVerifiedSwitch marks failure after exhausting switchRetries on a stuck device" {
+    $devs = [LogiDeviceInfo[]]@(
+        (New-Object LogiDeviceInfo -Property @{ DevicePath = "kbd"; ProductId = 0xB378; Transport = "BLE"; DeviceIndex = 0xFF; ChangeHostFeatureIndex = 0x0A; ReportLength = 20 })
+    )
+    $sendFn = [System.Func[LogiDeviceInfo, byte, string]]{ param($d, $t) return "" }
+    $stillFn = [System.Func[LogiDeviceInfo, byte, bool]]{ param($d, $t) return $true }
+    $sleepFn = [System.Action[int]]{ param($ms) }
+
+    $res = [LogiHidNative]::ExecuteVerifiedSwitch($devs, 3, 2, 300, $sendFn, $stillFn, $sleepFn)
+    Assert-Equal 3 $res[0].Attempts "1 initial attempt + 2 retries = 3 total attempts"
+    Assert-True (-not $res[0].VerifiedDisconnected) "Must not report verified disconnected"
+    Assert-True (-not $res[0].Success) "Must mark failure when still connected after all retries"
+    Assert-True ($res[0].Error -like "*remained connected*") "Must include clear diagnostic error message"
+}
+
 Write-Output ""
 Write-Output ("Summary: {0} passed, {1} failed" -f $passed, $failed)
 if ($failed -gt 0) {

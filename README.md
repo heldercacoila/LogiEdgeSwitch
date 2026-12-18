@@ -92,6 +92,8 @@ All fields below are optional. If omitted, the default value listed in the table
 | `pollIntervalMs` | `integer` | `25` | `>= 10` | WinForms timer polling interval in milliseconds for cursor/key evaluation. |
 | `monitorRefreshMs` | `integer` | `2000` | `>= 250` | Periodic interval in milliseconds to refresh active monitor rectangles in addition to the immediate Windows `DisplaySettingsChanged` event. |
 | `postSwitchCtrlReleaseDelayMs` | `integer` | `250` | `>= 50` | Delay in milliseconds after sending the HID++ switch command before injecting a second synthetic `Ctrl` `KEYUP` event. |
+| `switchRetries` | `integer` | `3` | `>= 0` | Number of post-switch verification and selective retry rounds for any device that remains connected to this PC after the initial `setCurrentHost` command. Set `0` to disable post-switch verification. |
+| `switchVerifyDelayMs` | `integer` | `300` | `>= 0` | Milliseconds to wait after sending `setCurrentHost` before probing each device to verify it has disconnected from this PC. |
 | `channels` | `object` | `{"1":"PC 1","2":"PC 2","3":"PC 3"}` | Keys `"1"`, `"2"`, `"3"` -> display strings | Custom labels displayed in the System Tray context menu. |
 
 ### Multi-PC Setup Example (3 PCs)
@@ -116,7 +118,7 @@ Assume Logitech channels are paired as: **Channel 1 = Right PC**, **Channel 2 = 
 3. **Outer-Edge Filtering:** A switch triggers only if the cursor is within `edgeTolerancePx` of its current monitor's edge, that monitor is within `alignTolerancePx` of the global desktop extreme (`GlobalMinX`/`GlobalMaxX`/`GlobalMinY`/`GlobalMaxY`), and no other active monitor exists beyond that boundary at the cursor coordinate. Internal seams between monitors attached to the same PC never trigger a host switch.
 4. **Modifier Isolation:** Requires `Ctrl` (`VK_LCONTROL` or `VK_RCONTROL`) held without `Shift`, `Alt`, `Win`, mouse buttons, or alphanumeric/function keys, preventing triggers during shortcuts such as `Ctrl+C`, `Ctrl+V`, or `Ctrl+Click` near screen edges.
 5. **Stuck-`Ctrl` Prevention:** Before transmitting HID++ `setCurrentHost`, nudges the cursor inward by `nudgePx` and sends `SendInput(KEYEVENTF_KEYUP)` for both `VK_LCONTROL` and `VK_RCONTROL`. Sends a second `KEYUP` after `postSwitchCtrlReleaseDelayMs` so Windows on the source PC never retains a stuck `Ctrl` state after BLE/RF disconnection.
-6. **Simultaneous Device Switching:** Resolves all matching HID++ `0x1814` endpoints first, opens their handles, and transmits `setCurrentHost` back-to-back to all devices so keyboard and mouse switch together.
+6. **Simultaneous Switching with Post-Switch Verification & Retry:** Resolves all matching HID++ `0x1814` endpoints first (with BLE wakeup retry if a sleeping device misses the first probe), transmits `setCurrentHost` to all devices, then waits `switchVerifyDelayMs` and probes each device via `getHostInfo`. Any device that stops responding (or reports offline on a receiver) is marked verified; any device still answering on the local host receives selective retries up to `switchRetries` rounds.
 
 ---
 

@@ -201,10 +201,13 @@ function Invoke-SafeHostSwitch {
 
         $transport = if ($script:config.PSObject.Properties['transport'] -and $script:config.transport) { [string]$script:config.transport } else { "auto" }
         $pids = if ($script:config.PSObject.Properties['productIds']) { $script:config.productIds } else { @() }
+        $switchRetries = if ($script:config.PSObject.Properties['switchRetries']) { [int]$script:config.switchRetries } else { 3 }
+        $verifyDelayMs = if ($script:config.PSObject.Properties['switchVerifyDelayMs']) { [int]$script:config.switchVerifyDelayMs } else { 300 }
 
-        $results = Invoke-LogiHostSwitch -Channel $TargetChannel -Transport $transport -ProductIds $pids
+        $results = Invoke-LogiHostSwitch -Channel $TargetChannel -Transport $transport -ProductIds $pids -SwitchRetries $switchRetries -VerifyDelayMs $verifyDelayMs
         $okCount = @($results | Where-Object { $_.Success }).Count
-        Write-TrayLog ("Switched to channel {0} (reason={1}, devices={2}/{3})" -f $TargetChannel, $Reason, $okCount, @($results).Count)
+        $detail = (@($results | ForEach-Object { "0x{0:X4}(att={1},ver={2})" -f $_.ProductId, $_.Attempts, $_.VerifiedDisconnected })) -join ", "
+        Write-TrayLog ("Switched to channel {0} (reason={1}, devices={2}/{3} [{4}])" -f $TargetChannel, $Reason, $okCount, @($results).Count, $detail)
 
         $ctrlReleaseTimer.Stop()
         $ctrlReleaseTimer.Start()

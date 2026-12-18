@@ -11,6 +11,8 @@
   "pollIntervalMs": 25,
   "monitorRefreshMs": 2000,
   "postSwitchCtrlReleaseDelayMs": 250,
+  "switchRetries": 3,
+  "switchVerifyDelayMs": 300,
   "edges": {
     "left": 2
   },

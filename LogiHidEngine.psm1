@@ -29,6 +29,8 @@ public class LogiSwitchResult {
     public byte DeviceIndex;
     public byte FeatureIndex;
     public int TargetChannel;
+    public int Attempts;
+    public bool VerifiedDisconnected;
     public bool Success;
     public string Error;
 }
@@ -322,7 +324,11 @@ public static class LogiHidNative {
                         if (allowBle && caps.UsagePage == 0xFF43) {
                             string dedupKey = "BLE:" + attrs.ProductID + ":" + path;
                             if (seen.Contains(dedupKey)) continue;
-                            var dev = ProbeSlot(h, path, attrs, caps, "BLE", 0xFF, 800);
+                            var dev = ProbeSlot(h, path, attrs, caps, "BLE", 0xFF, 600);
+                            if (dev == null) {
+                                Thread.Sleep(150);
+                                dev = ProbeSlot(h, path, attrs, caps, "BLE", 0xFF, 600);
+                            }
                             if (dev != null) {
                                 results.Add(dev);
                                 seen.Add(dedupKey);
@@ -354,63 +360,169 @@ public static class LogiHidNative {
         return results.ToArray();
     }
 
-    public static LogiSwitchResult[] SwitchAllToChannel(int targetChannelOneBased, string transportFilter, ushort[] allowedPids) {
+    private static bool SendSwitchOnce(LogiDeviceInfo d, byte targetZeroBased, out string error) {
+        error = "";
+        using (var h = CreateFile(d.DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero)) {
+            if (h.IsInvalid) {
+                error = "CreateFile failed with Win32 error " + Marshal.GetLastWin32Error();
+                return false;
+            }
+            byte[] req = BuildSetCurrentHostReport(d.ReportLength, d.DeviceIndex, d.ChangeHostFeatureIndex, targetZeroBased, 0x0C);
+            int err;
+            if (!WriteOnly(h, req, 500, out err)) {
+                error = "WriteFile failed with Win32 error " + err;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    private static bool IsDeviceStillOnOtherHost(LogiDeviceInfo d, byte targetZeroBased, int timeoutMs) {
+        using (var h = CreateFile(d.DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero)) {
+            if (h.IsInvalid) {
+                return false;
+            }
+            byte[] reqInfo = BuildGetHostInfoReport(d.ReportLength, d.DeviceIndex, d.ChangeHostFeatureIndex, 0x0D);
+            byte[] respInfo;
+            if (!SendAndRead(h, reqInfo, d.ReportLength, out respInfo, timeoutMs)) {
+                return false;
+            }
+            if (respInfo[0] != 0x11 || respInfo[2] != d.ChangeHostFeatureIndex) {
+                return false;
+            }
+            return respInfo[5] != targetZeroBased;
+        }
+    }
+
+    public static LogiSwitchResult[] ExecuteVerifiedSwitch(
+        LogiDeviceInfo[] devices,
+        int targetChannelOneBased,
+        int switchRetries,
+        int verifyDelayMs,
+        Func<LogiDeviceInfo, byte, string> sendFunc,
+        Func<LogiDeviceInfo, byte, bool> isStillConnectedFunc,
+        Action<int> sleepAction) {
+
         if (targetChannelOneBased < 1 || targetChannelOneBased > 3) {
             throw new ArgumentOutOfRangeException("targetChannelOneBased", "Channel must be 1, 2, or 3.");
         }
 
+        int maxRetries = Math.Max(0, switchRetries);
+        int delayMs = Math.Max(0, verifyDelayMs);
         byte targetZeroBased = (byte)(targetChannelOneBased - 1);
-        var devices = DiscoverDevices(transportFilter, allowedPids);
-        var outcomes = new List<LogiSwitchResult>();
 
-        // Open handles first so setCurrentHost writes fire back-to-back across all devices
-        var handles = new List<SafeFileHandle>();
-        var validDevices = new List<LogiDeviceInfo>();
-        try {
-            foreach (var d in devices) {
-                var h = CreateFile(d.DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
-                if (h.IsInvalid) {
-                    outcomes.Add(new LogiSwitchResult {
-                        DevicePath = d.DevicePath,
-                        ProductId = d.ProductId,
-                        Transport = d.Transport,
-                        DeviceIndex = d.DeviceIndex,
-                        FeatureIndex = d.ChangeHostFeatureIndex,
-                        TargetChannel = targetChannelOneBased,
-                        Success = false,
-                        Error = "CreateFile failed with Win32 error " + Marshal.GetLastWin32Error()
-                    });
-                    continue;
+        var results = new LogiSwitchResult[devices.Length];
+        var pendingIndices = new List<int>();
+
+        // Attempt 1: fire switch across all devices back-to-back
+        for (int i = 0; i < devices.Length; i++) {
+            var d = devices[i];
+            string err = sendFunc(d, targetZeroBased);
+            bool writeOk = string.IsNullOrEmpty(err);
+            results[i] = new LogiSwitchResult {
+                DevicePath = d.DevicePath,
+                ProductId = d.ProductId,
+                Transport = d.Transport,
+                DeviceIndex = d.DeviceIndex,
+                FeatureIndex = d.ChangeHostFeatureIndex,
+                TargetChannel = targetChannelOneBased,
+                Attempts = 1,
+                VerifiedDisconnected = false,
+                Success = writeOk,
+                Error = writeOk ? "" : err
+            };
+            pendingIndices.Add(i);
+        }
+
+        if (maxRetries == 0) {
+            return results;
+        }
+
+        // Verification and selective retry rounds
+        for (int round = 1; round <= maxRetries && pendingIndices.Count > 0; round++) {
+            if (delayMs > 0) {
+                sleepAction(delayMs);
+            }
+
+            var stillConnected = new List<int>();
+            foreach (int idx in pendingIndices) {
+                if (isStillConnectedFunc(devices[idx], targetZeroBased)) {
+                    stillConnected.Add(idx);
                 }
-                handles.Add(h);
-                validDevices.Add(d);
+                else {
+                    results[idx].VerifiedDisconnected = true;
+                    results[idx].Success = true;
+                    results[idx].Error = "";
+                }
             }
 
-            for (int i = 0; i < validDevices.Count; i++) {
-                var d = validDevices[i];
-                var h = handles[i];
-                byte[] req = BuildSetCurrentHostReport(d.ReportLength, d.DeviceIndex, d.ChangeHostFeatureIndex, targetZeroBased, 0x0C);
-                int err;
-                bool ok = WriteOnly(h, req, 500, out err);
-                outcomes.Add(new LogiSwitchResult {
-                    DevicePath = d.DevicePath,
-                    ProductId = d.ProductId,
-                    Transport = d.Transport,
-                    DeviceIndex = d.DeviceIndex,
-                    FeatureIndex = d.ChangeHostFeatureIndex,
-                    TargetChannel = targetChannelOneBased,
-                    Success = ok,
-                    Error = ok ? "" : ("WriteFile failed with Win32 error " + err)
-                });
+            if (stillConnected.Count == 0) {
+                pendingIndices.Clear();
+                break;
             }
+
+            foreach (int idx in stillConnected) {
+                string err = sendFunc(devices[idx], targetZeroBased);
+                results[idx].Attempts++;
+                if (!string.IsNullOrEmpty(err)) {
+                    results[idx].Error = err;
+                }
+            }
+
+            pendingIndices = stillConnected;
         }
-        finally {
-            foreach (var h in handles) {
-                h.Dispose();
+
+        // Final verification after last retry round if any devices were retried
+        if (pendingIndices.Count > 0) {
+            if (delayMs > 0) {
+                sleepAction(delayMs);
+            }
+            foreach (int idx in pendingIndices) {
+                if (!isStillConnectedFunc(devices[idx], targetZeroBased)) {
+                    results[idx].VerifiedDisconnected = true;
+                    results[idx].Success = true;
+                    results[idx].Error = "";
+                }
+                else {
+                    results[idx].VerifiedDisconnected = false;
+                    results[idx].Success = false;
+                    if (string.IsNullOrEmpty(results[idx].Error)) {
+                        results[idx].Error = "Device remained connected on local host after " + results[idx].Attempts + " attempt(s).";
+                    }
+                }
             }
         }
 
-        return outcomes.ToArray();
+        return results;
+    }
+
+    public static LogiSwitchResult[] SwitchAllToChannel(int targetChannelOneBased, string transportFilter, ushort[] allowedPids) {
+        return SwitchAllToChannel(targetChannelOneBased, transportFilter, allowedPids, 3, 300);
+    }
+
+    public static LogiSwitchResult[] SwitchAllToChannel(int targetChannelOneBased, string transportFilter, ushort[] allowedPids, int switchRetries, int verifyDelayMs) {
+        if (targetChannelOneBased < 1 || targetChannelOneBased > 3) {
+            throw new ArgumentOutOfRangeException("targetChannelOneBased", "Channel must be 1, 2, or 3.");
+        }
+
+        var devices = DiscoverDevices(transportFilter, allowedPids);
+        if (devices.Length == 0) {
+            return new LogiSwitchResult[0];
+        }
+
+        return ExecuteVerifiedSwitch(
+            devices,
+            targetChannelOneBased,
+            switchRetries,
+            verifyDelayMs,
+            (d, target) => {
+                string err;
+                SendSwitchOnce(d, target, out err);
+                return err;
+            },
+            (d, target) => IsDeviceStillOnOtherHost(d, target, 250),
+            ms => Thread.Sleep(ms)
+        );
     }
 }
 "@
@@ -512,11 +624,13 @@ function Invoke-LogiHostSwitch {
         [ValidateRange(1, 3)]
         [int]$Channel,
         [string]$Transport = "auto",
-        $ProductIds = @()
+        $ProductIds = @(),
+        [int]$SwitchRetries = 3,
+        [int]$VerifyDelayMs = 300
     )
 
     $pids = ConvertTo-UInt16ProductIds -ProductIds $ProductIds
-    return ,@([LogiHidNative]::SwitchAllToChannel($Channel, $Transport, $pids))
+    return ,@([LogiHidNative]::SwitchAllToChannel($Channel, $Transport, $pids, $SwitchRetries, $VerifyDelayMs))
 }
 
 Export-ModuleMember -Function @(
